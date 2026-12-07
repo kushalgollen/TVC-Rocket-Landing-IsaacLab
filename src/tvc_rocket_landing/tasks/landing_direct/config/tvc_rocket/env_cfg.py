@@ -1,41 +1,29 @@
-# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
-# All rights reserved.
-#
-# SPDX-License-Identifier: BSD-3-Clause
-
-
 from __future__ import annotations
 
-import math
+from pathlib import Path
+import tvc_rocket_landing
+
+_ASSETS_DIR = Path(tvc_rocket_landing.__file__).resolve().parent / "assets" / "data"
 
 import isaaclab.sim as sim_utils
-from isaaclab.assets import ArticulationCfg, AssetBaseCfg
+from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
 from isaaclab.envs import DirectRLEnvCfg
-from isaaclab.physics import PhysxAutoCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sim import SimulationCfg
 from isaaclab.utils import configclass
 from isaaclab.visualizers import VisualizerCfg
 from isaaclab_newton.physics import KaminoPADMMSolverCfg, MJWarpSolverCfg, NewtonCfg
-from isaaclab_ov.physics import OvPhysxCfg
-from isaaclab_physx.physics import PhysxCfg
-
 from isaaclab_tasks.utils import PresetCfg
-
-from isaaclab_assets.robots.cartpole import CARTPOLE_CFG
 
 
 @configclass
-class LandingPhysicsCfg(PresetCfg):
-    """Physics presets for the cart-pole environment."""
+class TvcRocketPhysicsCfg(PresetCfg):
+    """Physics presets (kit-less Newton)."""
 
-    isaacsim_physx: PhysxCfg = PhysxCfg()
-    ovphysx: OvPhysxCfg = OvPhysxCfg()
-    physx: PhysxAutoCfg = PhysxAutoCfg(isaacsim_physx=isaacsim_physx, ovphysx=ovphysx)
     newton_mjwarp: NewtonCfg = NewtonCfg(
         solver_cfg=MJWarpSolverCfg(
-            njmax=5,
-            nconmax=3,
+            njmax=32,
+            nconmax=16,
             cone="pyramidal",
             impratio=1,
             integrator="implicitfast",
@@ -53,55 +41,69 @@ class LandingPhysicsCfg(PresetCfg):
 
 
 @configclass
-class LandingSceneCfg(InteractiveSceneCfg):
-    """Scene configuration for the cart-pole environment."""
+class TvcRocketSceneCfg(InteractiveSceneCfg):
+    """Scene configuration with Falcon 9 booster, landing pad, ground plane and light."""
 
-    robot: ArticulationCfg = CARTPOLE_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
-    ground: AssetBaseCfg = AssetBaseCfg(prim_path="/World/ground", spawn=sim_utils.GroundPlaneCfg())
+    rocket: RigidObjectCfg = RigidObjectCfg(
+        prim_path="{ENV_REGEX_NS}/Rocket",
+        spawn=sim_utils.UsdFileCfg(
+            usd_path=str(_ASSETS_DIR / "falcon9_booster.usda"),
+            rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                linear_damping=0.05,
+                angular_damping=0.05,
+                max_depenetration_velocity=10.0,
+            ),
+            mass_props=sim_utils.MassPropertiesCfg(mass=10.0),
+        ),
+        init_state=RigidObjectCfg.InitialStateCfg(pos=(0.0, 0.0, 50.0)),
+    )
+    pad: AssetBaseCfg = AssetBaseCfg(
+        prim_path="{ENV_REGEX_NS}/LandingPad",
+        spawn=sim_utils.UsdFileCfg(
+            usd_path=str(_ASSETS_DIR / "landing_pad.usda"),
+            scale=(0.15, 0.15, 0.15),
+        ),
+        init_state=AssetBaseCfg.InitialStateCfg(pos=(0.0, 0.0, 0.005)),
+    )
+    ground: AssetBaseCfg = AssetBaseCfg(
+        prim_path="/World/ground",
+        spawn=sim_utils.GroundPlaneCfg(),
+    )
     light: AssetBaseCfg = AssetBaseCfg(
-        prim_path="/World/Light", spawn=sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75))
+        prim_path="/World/Light",
+        spawn=sim_utils.DomeLightCfg(intensity=2000.0, color=(0.75, 0.75, 0.75)),
     )
 
 
 @configclass
-class LandingEnvCfg(DirectRLEnvCfg):
-    """Configuration for the cart-pole environment."""
-
-    # env
+class TvcRocketEnvCfg(DirectRLEnvCfg):
+    # Simulazione: fisica a 100 Hz, policy a 50 Hz (decimation = 2)
     decimation = 2
-    episode_length_s = 5.0
-    # - spaces definition
-    action_space = 1
-    observation_space = 4
+    episode_length_s = 15.0
+    action_space = 3        # [throttle, gimbal_x, gimbal_y]
+    observation_space = 15  # pos(3), vel(3), proj_grav(3), ang_vel(3), actuators(3)
     state_space = 0
 
-    # simulation
-    sim: SimulationCfg = SimulationCfg(dt=1 / 120, render_interval=decimation, physics=LandingPhysicsCfg())
-
-    # scene
-    scene: LandingSceneCfg = LandingSceneCfg(
-        num_envs=4096, env_spacing=4.0, replicate_physics=True
+    # Simulazione con backend Newton
+    sim: SimulationCfg = SimulationCfg(
+        dt=1 / 100,
+        render_interval=decimation,
+        physics=TvcRocketPhysicsCfg(),
     )
 
-    # custom parameters/scales
-    # - controllable joints
-    cart_dof_name = "slider_to_cart"
-    pole_dof_name = "cart_to_pole"
-    # - action scale
-    action_scale = 100.0  # [N]
-    # - reward scales
-    rew_scale_alive = 1.0
-    rew_scale_terminated = -2.0
-    rew_scale_pole_pos = -1.0
-    rew_scale_cart_vel = -0.01
-    rew_scale_pole_vel = -0.005
-    # - reset states/conditions
-    initial_cart_position_range = (-1.0, 1.0)  # [m]
-    initial_cart_velocity_range = (-0.5, 0.5)  # [m/s]
-    initial_pole_angle_range = (-0.25 * math.pi, 0.25 * math.pi)  # [rad]
-    initial_pole_velocity_range = (-0.25 * math.pi, 0.25 * math.pi)  # [rad/s]
-    max_cart_pos = 3.0  # reset if cart exceeds this position [m]
+    # Scena
+    scene: TvcRocketSceneCfg = TvcRocketSceneCfg(
+        num_envs=2048,
+        env_spacing=15.0,
+        replicate_physics=True,
+    )
+
+    # Parametri fisici TVC
+    max_thrust: float = 245.0        # ~2.5x il peso (10 kg * 9.81)
+    max_gimbal_rad: float = 0.2618   # 15 gradi in radianti
+    nozzle_arm: float = 1.0          # distanza CoM -> ugello
+    actuator_tau: float = 0.05       # ritardo attuatori (50 ms)
+    start_altitude: float = 50.0
 
     def __post_init__(self) -> None:
-        """Configure the default visualizer camera."""
-        self.sim.default_visualizer_cfg = VisualizerCfg(eye=(8.0, 0.0, 5.0))
+        self.sim.default_visualizer_cfg = VisualizerCfg(eye=(45.0, 0.0, 25.0))

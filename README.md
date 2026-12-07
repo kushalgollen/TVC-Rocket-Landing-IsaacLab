@@ -1,136 +1,180 @@
-# tvc_rocket_landing
+# 3D TVC Rocket Landing in Isaac Lab
 
-An installable downstream Isaac Lab task package with a standard uv `src` layout.
+Autonomous 6-DoF propulsive landing of a Thrust-Vector-Controlled (TVC) rocket trained with **PPO (RSL-RL)** in **Isaac Lab** using the kit-less **Newton** physics backend.
 
-The registered tasks are:
-- `TvcRocketLanding-Landing-Tvc-Rocket-Direct`
+The agent learns to execute a **hoverslam (suicide burn)** from 40–55 m altitude under randomized initial tilt, lateral drift, 50 ms actuator latency, and stochastic wind gusts—reaching a **96.3% landing success rate** across 2,048 randomized episodes.
 
+| Parallel Rollout (16 Envs) | Close-up TVC Hoverslam |
+| :---: | :---: |
+| ![Parallel Rollout](assets/demo_16envs.gif) | ![Close-up Hoverslam](assets/demo_closeup.gif) |
 
-## Installation
+### Why this project?
+Propulsive landing is a classic coupled, non-linear control problem: thrust acts below the center of mass, creating an inverted-pendulum dynamic that must be stabilized in 3D while simultaneously killing vertical and horizontal velocity before touchdown.
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then create the project environment. The default
-environment uses the Newton backend and does not install Isaac Sim:
+Using **Isaac Lab + Newton** makes it possible to simulate thousands of 6-DoF boosters in parallel on a single GPU, turning what is usually a fragile analytical trajectory optimization problem into an end-to-end RL policy that handles crosswinds, gusts, and actuator lag out of the box.
 
-```bash
-uv sync
-```
+---
 
-This project's `pyproject.toml` uses editable relative paths to an Isaac Lab source checkout. Update
-`[tool.uv.sources]` if either directory moves.
+## README Structure
+- [System Architecture & Physics](#system-architecture--physics)
+  - [Booster Model & USD Pipeline](#booster-model--usd-pipeline)
+  - [TVC Actuation & Wind Model](#tvc-actuation--wind-model)
+  - [Environment Specification](#environment-specification)
+- [Engineering Journey (v1 → v3)](#engineering-journey-v1--v3)
+  - [v1 → v2: From Hard Slams to Hoverslam](#v1--v2-from-hard-slams-to-hoverslam)
+  - [The PPO Entropy Challenge](#the-ppo-entropy-challenge)
+  - [v3: Crosswinds & Ground Boundary Layer](#v3-crosswinds--ground-boundary-layer)
+  - [Visualizing TVC Without Hurting Physics](#visualizing-tvc-without-hurting-physics)
+- [Evaluation & Telemetry](#evaluation--telemetry)
+- [Quick Start](#quick-start)
+- [Credits](#credits)
 
-The project forwards every optional extra declared by the Isaac Lab package used to create it, including physics,
-rendering, visualizer, RL, teleoperation, and development features. Inspect `pyproject.toml` for the complete list and
-pass each required extra to `uv run`:
+---
 
-```bash
-# Standalone OV PhysX
-uv run --extra ovphysx isaaclab random_agent --task <TASK_NAME> physics=ovphysx
+## System Architecture & Physics
 
-# Isaac Sim with PhysX and RTX rendering
-uv run --extra isaacsim isaaclab random_agent --task <TASK_NAME> physics=isaacsim_physx
+### Booster Model & USD Pipeline
 
-# Isaac Sim with the Rerun visualizer
-uv run --extra isaacsim --extra rerun isaaclab random_agent --task <TASK_NAME> --viz rerun
-```
+Running mesh-to-mesh collisions on a detailed Falcon 9 asset introduces contact jitter and slows down parallel rollouts. To keep Newton fast (~90 FPS at 16 envs) while preserving visual fidelity, **physics and visuals are decoupled**:
 
-The `all` extra forwards Isaac Lab's `all` selection. The `ov` extra installs both the `ovphysx` and `ovrtx` runtimes;
-you can also select either independently. Commit `pyproject.toml` and `uv.lock` so collaborators use the same
-environment.
+| Parameter | Value | Notes |
+| :--- | :--- | :--- |
+| **Mass** | `10.0 kg` | Rigid body with analytical center of mass at `(0, 0, 0)` |
+| **Diagonal Inertia** | `[3.49, 3.49, 0.31] kg·m²` | Solid cylinder approximation ($H = 2.0\text{ m}, R = 0.25\text{ m}$) |
+| **Collider** | Invisible cylinder (`2.0 m × 0.25 m`) | Clean, jitter-free ground contact |
+| **Visual Mesh** | Falcon 9 booster (`.usda` layer) | Non-destructive wrapper referencing `.usdz` |
 
-## Run the tasks
+> **Design Note — Why `.usda` wrappers instead of re-exporting `.usdc`?**  
+> Exporting modified stages from memory broke relative texture/mesh references inside the `.usdz` archive. Using lightweight ASCII `.usda` wrapper layers cleanly references the source asset, programmatically deactivates unused parts (Dragon 2 capsule, signage), normalizes scale/origin, and injects `RigidBodyAPI` / `MassAPI` without duplicating heavy binary assets.
 
-Replace the placeholders below with a task listed above and a selected RL library.
+### TVC Actuation & Wind Model
 
-```bash
-# List this project's environments and their available presets
-uv run isaaclab list_envs --show_presets
-
-# Exercise an environment without a trained policy
-uv run isaaclab zero_agent --task <TASK_NAME> --num_envs 16
-uv run isaaclab random_agent --task <TASK_NAME> --num_envs 16
-
-# Train and play
-uv run isaaclab train --rl_library <RL_LIBRARY> --task <TASK_NAME>
-uv run isaaclab play --rl_library <RL_LIBRARY> --task <TASK_NAME> --checkpoint latest
-
-# Distributed training
-uv run isaaclab train_multigpu --rl_library <RL_LIBRARY> --task <TASK_NAME> --num_gpus 2
-
-# Benchmark startup, runtime, training, or play
-uv run isaaclab benchmark runtime --task <TASK_NAME> --num_envs 16 --num_steps 1000
-uv run isaaclab benchmark training --rl_library <RL_LIBRARY> --task <TASK_NAME> --max_iterations 10
-```
-
-Use `physics=<PRESET>` to select one of the presets shown by `isaaclab list_envs`.
-
-## Project structure
-
-Task families live in `src/tvc_rocket_landing/tasks`. Within a manager-based family, task-wide MDP terms live in `mdp`, while
-robot-specific scenes, registrations, and agent configurations live in `config/tvc_rocket`. Add another robot by
-creating a sibling of `config/tvc_rocket`; add another task by creating a sibling task-family directory.
-
-## Project assets
-
-Keep project-owned USD files and related data under `src/tvc_rocket_landing/assets/data`. The asset module exposes a
-stable path that works from an editable checkout and an installed wheel:
+Real rocket engines cannot change thrust or gimbal angle instantaneously. Raw policy actions `[-1, 1]` are mapped to physical targets and passed through a **first-order low-pass filter** ($\tau = 50\text{ ms}$):
 
 ```python
-from tvc_rocket_landing.assets import TVC_ROCKET_LANDING_ASSETS_DIR
+# First-order actuator lag (tau = 50 ms)
+self.alpha = self.step_dt / (self.cfg.actuator_tau + self.step_dt)
+self.actuator_state += self.alpha * (targets - self.actuator_state)
 
-robot_usd_path = TVC_ROCKET_LANDING_ASSETS_DIR / "robots" / "my_robot.usd"
+# Thrust vector in body frame + torque from nozzle lever arm (L)
+fx = T * torch.sin(gy)
+fy = -T * torch.sin(gx) * torch.cos(gy)
+fz = T * torch.cos(gx) * torch.cos(gy)
+
+tx = L * fy
+ty = -L * fx
+tz = -0.2 * ang_vel_b[:, 2]  # Light roll damping
 ```
 
-Keep asset configuration in the `tvc_rocket_landing.assets` package and pass `str(robot_usd_path)` to configuration fields that
-expect a string. USD files are configured for Git LFS by the project's `.gitattributes`; install Git LFS before adding
-large binary assets.
+Lateral disturbances combine a per-episode steady crosswind ($\pm 15\text{ N}$ on X/Y) with per-step gusts ($\pm 3\text{ N}$), attenuated near the ground by a **3 m boundary layer**:
 
-## Development
+```python
+alt = torch.clamp(root_pos_w[:, 2] - env_origins[:, 2] - 1.0, min=0.0)
+wind_scale = torch.clamp(alt / 3.0, min=0.0, max=1.0).unsqueeze(-1)
+wind_w = (self.wind_force + gust) * wind_scale
+```
 
-Run the registration test and code-quality checks through the project environment:
+### Environment Specification
 
+| Component | Details |
+| :--- | :--- |
+| **Observation Space (15D)** | Relative position `(3)`, linear velocity `(3)`, projected gravity `(3)`, angular velocity `(3)`, filtered actuator state `(3)` |
+| **Action Space (3D)** | Normalized throttle `[-1, 1]`, gimbal X `[-1, 1]`, gimbal Y `[-1, 1]` |
+| **Initial Randomization** | Altitude `40–55 m`, XY offset `±8 m`, roll/pitch `±15°`, lateral velocity `±3 m/s`, vertical velocity `0 to -5 m/s` |
+| **Success Criterion** | Touchdown speed `< 1.5 m/s`, upright alignment `> 0.94`, held steadily on the pad for `1.0 s` (50 steps) with engine cutoff |
+
+---
+
+## Engineering Journey (v1 → v3)
+
+Most of the work in this project wasn't setting up the simulator—it was diagnosing why the RL agent kept finding creative ways to fail, and fixing each failure mode systematically.
+
+### v1 → v2: From Hard Slams to Hoverslam
+* **The Problem:** The first baseline (`v1`) converged quickly toward the pad, but exploited single-frame touchdown detection by slamming into the ground at `2–3 m/s` or bouncing on contact. Adding the `50 ms` actuator lag made things worse: the policy reacted too late near the ground and entered gimbal oscillations.
+* **The Fix:**
+  1. Replaced single-frame touchdown with a **1-second hold criterion** (`50 steps` at `< 1.5 m/s` and `upright > 0.94`) paired with an engine-cutoff reward (`rew_stay`).
+  2. Added a **piecewise 3D velocity guidance corridor** with heavier tracking weights below `10 m` and `5 m`, plus a quadratic speed wall below `4 m`.
+  3. Set the **time penalty to zero below `5 m`**—removing rush pressure near the pad immediately eliminated hard impacts and produced a clean hoverslam.
+
+```python
+# Hold softly on the pad for 1.0 s (50 steps) and shut down the engine
+on_ground = alt < 0.15
+is_soft = on_ground & (impact_speed < 1.5) & (upright > 0.94)
+self.landed_steps = torch.where(is_soft, self.landed_steps + 1, torch.zeros_like(self.landed_steps))
+
+rew_stay = 1.0 * is_soft.float() - 0.5 * (T / max_thrust) * is_soft.float()
+completed_landing = self.landed_steps >= 50
+```
+
+### The PPO Entropy Challenge
+> **Key Takeaway:** In continuous 6-DoF rocket control, policy entropy is a knife-edge between local optima and touchdown jitter.
+
+* **Too little entropy (early collapse):** The agent got trapped in conservative local optima—either hovering indefinitely to avoid crash penalties, or diving straight down to terminate the episode early.
+* **Too much entropy (late training):** The policy could reach the pad, but high action variance injected noisy gimbal commands right before contact, tipping the booster over during the final meter.
+* **The Fix:** Tuned PPO's exploration balance (`entropy_coef` and action std schedule) alongside dense, smooth shaping rewards (`rew_brake_track` and action-rate smoothing `rew_smooth`). This kept exploration alive early on to discover aggressive braking trajectories while letting action variance tighten naturally in the final landing corridor.
+
+### v3: Crosswinds & Ground Boundary Layer
+* **The Problem:** Applying full lateral wind ($\pm 15\text{ N}$) + gusts ($\pm 3\text{ N}$) all the way down to `z = 0` caused a subtle failure: the rocket landed cleanly, shut off its engine, and was then blown over *while sitting on the pad* during the 1-second hold window.
+* **The Fix:** Introducing the **3 m ground boundary layer** (`wind_scale`) solved post-touchdown tip-overs while preserving full disturbance rejection in flight. The resulting policy (`tvc_wind_v3.pt`) leans into the crosswind during descent and straightens up right before touchdown.
+
+### Visualizing TVC Without Hurting Physics
+To make thrust modulation and gimbal corrections immediately visible without adding rigid-body or particle overhead, the engine plume is rendered with GPU-batched `VisualizationMarkers`—combining an **orange outer cone** and a **shorter yellow-white incandescent inner core** with $\pm 8\%$ high-frequency flicker, driven directly by `actuator_state`.
+
+---
+
+## Evaluation & Telemetry
+
+Evaluated across **2,048 randomized episodes** with crosswinds and gusts active (`checkpoints/tvc_wind_v3.pt`):
+
+* **Success Rate:** `96.3%`
+* **Touchdown Precision:** The vast majority of landings cluster tightly within a `0.5 m` radius of pad center.
+
+<p align="center">
+  <img src="assets/landing_dispersion.png" width="48%" alt="Landing Dispersion"/>
+</p>
+
+The single-episode telemetry below highlights the learned **hoverslam profile**: aggressive deceleration near the ground, active TVC gimbal stabilization against initial tilt and wind, and clean engine cutoff at touchdown.
+
+<p align="center">
+  <img src="assets/telemetry_profile.png" width="95%" alt="Telemetry Profile"/>
+</p>
+
+---
+
+## Quick Start
+
+### 1. Play Trained Policy (16 Parallel Envs)
 ```bash
-uv run pytest
-uv run pre-commit run --all-files
+uv run isaaclab play \
+  --rl_library rsl_rl \
+  --task TvcRocketLanding-Landing-Tvc-Rocket-Direct \
+  --num_envs 16 \
+  --visualizer newton \
+  --checkpoint checkpoints/tvc_wind_v3.pt
 ```
 
-The test helpers under `source/isaaclab_tasks/test` in the Isaac Lab repository are not part of the installed
-`isaaclab_tasks` package. Keep test fixtures in this project and use public Isaac Lab APIs. If you copy
-`env_test_utils.py`, it becomes vendored code whose upstream changes you must track.
-
-To configure VS Code or Cursor, run the `setup_python_env` task or invoke its command directly:
-
+### 2. Play Single-Env Close-up
 ```bash
-uv run isaaclab --editor
+uv run isaaclab play \
+  --rl_library rsl_rl \
+  --task TvcRocketLanding-Landing-Tvc-Rocket-Direct \
+  --num_envs 1 \
+  --visualizer newton \
+  --checkpoint checkpoints/tvc_wind_v3.pt
 ```
 
-The setup command selects the active interpreter and writes a git-ignored `pyrightconfig.json`. The resulting
-configuration inherits the project's checked-in Pyright settings and adds the Isaac Sim extensions, project `src` root,
-and any Isaac Lab packages discovered in the active Python environment. This supports both Pylance in VS Code and
-basedpyright in Cursor.
-
-In VS Code, use Pylance and select the interpreter that ran the setup command. In Cursor, install the
-[basedpyright extension](https://marketplace.visualstudio.com/items?itemName=detachhead.basedpyright) instead of
-Pylance, select the same interpreter, and reload the window. Both language servers read `pyrightconfig.json`.
-
-When using the `isaacsim` extra, include it while generating the editor configuration so the command can discover the
-Isaac Sim installation:
-
+### 3. Train from Scratch
 ```bash
-uv run --extra isaacsim isaaclab --editor
+uv run isaaclab train \
+  --rl_library rsl_rl \
+  --task TvcRocketLanding-Landing-Tvc-Rocket-Direct \
+  --num_envs 2048 \
+  --max_iterations 2000
 ```
 
-For an Isaac Sim binaries installation that is not available in the project environment, provide its path explicitly:
+---
 
-```bash
-# Linux
-uv run isaaclab --editor --isaac_path <isaac-sim-path>
+## Credits
 
-# Windows
-uv run isaaclab --editor --isaac_path <isaac-sim-path>
-```
-
-## Troubleshooting
-
-If Pylance or basedpyright cannot resolve modules, confirm that the selected interpreter matches the one used to run the
-setup command, then reload the editor window. To add a missing extension or reduce indexing memory, edit the `extraPaths`
-array in the root `pyrightconfig.json`; remove simulator extension directories that the project does not use.
+* **3D Assets:** Falcon 9 booster & landing pad model by **Forest Katsch** (CC-BY), adapted into USD layers for Isaac Lab.
+* **Frameworks:** Built with [NVIDIA Isaac Lab](https://github.com/isaac-sim/IsaacLab), Newton physics backend, and [RSL-RL](https://github.com/leggedrobotics/rsl_rl).
