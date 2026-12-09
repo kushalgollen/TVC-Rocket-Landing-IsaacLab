@@ -185,7 +185,7 @@ uv run python scripts/eval_telemetry.py \
 uv run isaaclab train \
   --rl_library rsl_rl \
   --task TvcRocketLanding-Landing-Tvc-Rocket-Direct \
-  --num_envs 2048 \
+  --num_envs 4096 \
   --max_iterations 2000
 ```
 
