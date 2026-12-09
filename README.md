@@ -143,6 +143,16 @@ The single-episode telemetry below highlights the learned **hoverslam profile**:
 
 ## Quick Start
 
+### 0. Clone & Pull Checkpoints (Git LFS)
+> **Note:** Model checkpoints (`.pt`) are currently tracked via Git LFS. Make sure Git LFS is installed before running `play` or evaluation, otherwise the checkpoint files will only be 131-byte pointers.
+
+```bash
+git clone [https://github.com/kushalgollen/TVC-Rocket-Landing-IsaacLab.git](https://github.com/kushalgollen/TVC-Rocket-Landing-IsaacLab.git)
+cd TVC-Rocket-Landing-IsaacLab
+git lfs install && git lfs pull
+uv sync
+```
+
 ### 1. Play Trained Policy (16 Parallel Envs)
 ```bash
 uv run isaaclab play \
@@ -163,7 +173,14 @@ uv run isaaclab play \
   --checkpoint checkpoints/tvc_wind_v3.pt
 ```
 
-### 3. Train from Scratch
+### 3. Run Evaluation & Telemetry Plots
+To reproduce the **2,048-episode dispersion** and **single-episode telemetry** plots directly without running training:
+```bash
+uv run python scripts/eval_telemetry.py \
+  --checkpoint checkpoints/tvc_wind_v3.pt
+```
+
+### 4. Train from Scratch
 ```bash
 uv run isaaclab train \
   --rl_library rsl_rl \
