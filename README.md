@@ -178,6 +178,7 @@ To reproduce the **2,048-episode dispersion** and **single-episode telemetry** p
 ```bash
 uv run python scripts/eval_telemetry.py \
   --checkpoint checkpoints/tvc_wind_v3.pt \
+  --num_envs 2048 \
   --viz none
 ```
 
